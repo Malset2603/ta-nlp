@@ -327,15 +327,19 @@ def main() -> None:
 
             is_update_step = (step % args.grad_accum_steps == 0) or (step == len(train_loader))
             if is_update_step:
+                optimizer_stepped = True
                 if scaler is not None:
+                    scale_before = scaler.get_scale()
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                     scaler.step(optimizer)
                     scaler.update()
+                    optimizer_stepped = scaler.get_scale() >= scale_before
                 else:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                     optimizer.step()
-                scheduler.step()
+                if optimizer_stepped:
+                    scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
 
             pbar.set_postfix(loss=f"{running_loss / num_batches:.4f}")
