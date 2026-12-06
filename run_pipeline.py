@@ -229,8 +229,8 @@ def main() -> None:
     parser.add_argument(
         "--early_stopping_patience",
         type=int,
-        default=0,
-        help="Early stopping patience in epochs (0 = disabled)",
+        default=5,
+        help="Early stopping patience in epochs (default: 5; 0 = disabled)",
     )
     parser.add_argument(
         "--gradient_checkpointing",

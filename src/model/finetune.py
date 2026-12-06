@@ -186,7 +186,7 @@ def main() -> None:
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
     parser.add_argument("--n_best_size", type=int, default=20)
     parser.add_argument("--max_answer_length", type=int, default=50)
-    parser.add_argument("--early_stopping_patience", type=int, default=0, help="0 disables early stopping")
+    parser.add_argument("--early_stopping_patience", type=int, default=5, help="Default 5; 0 disables early stopping")
     parser.add_argument("--gradient_checkpointing", action="store_true")
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
