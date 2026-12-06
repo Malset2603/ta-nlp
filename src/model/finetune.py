@@ -23,6 +23,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import (
+    AutoConfig,
     AutoModelForQuestionAnswering,
     AutoTokenizer,
     get_linear_schedule_with_warmup,
@@ -38,28 +39,46 @@ from src.utils.io_utils import load_jsonl, save_json, set_seed
 from src.utils.metrics import evaluate_predictions
 
 
+def _build_qa_config(model_name_or_path, local_files_only: bool):
+    """Ensure config always has num_labels=2 for extractive QA (start, end).
+
+    Some checkpoints (e.g. indobenchmark/indobert-large-p2) ship with num_labels != 2
+    in config.json, which breaks BertForQuestionAnswering's logits.split(1, dim=-1).
+    """
+    config = AutoConfig.from_pretrained(model_name_or_path, local_files_only=local_files_only)
+    config.num_labels = 2
+    config.id2label = {0: "LABEL_0", 1: "LABEL_1"}
+    config.label2id = {"LABEL_0": 0, "LABEL_1": 1}
+    return config
+
+
 def load_pretrained_qa(model_name_or_path: str):
     """Load tokenizer & QA model from local path/cache first; download only if missing."""
     local_dir = Path(model_name_or_path)
     if local_dir.is_dir():
         print(f"[MODEL] Loading from local directory (no download): {local_dir}")
         tokenizer = AutoTokenizer.from_pretrained(local_dir, use_fast=True, local_files_only=True)
-        model = AutoModelForQuestionAnswering.from_pretrained(local_dir, local_files_only=True)
+        config = _build_qa_config(local_dir, local_files_only=True)
+        model = AutoModelForQuestionAnswering.from_pretrained(
+            local_dir, config=config, local_files_only=True
+        )
         return tokenizer, model
 
     try:
         tokenizer = AutoTokenizer.from_pretrained(
             model_name_or_path, use_fast=True, local_files_only=True
         )
+        config = _build_qa_config(model_name_or_path, local_files_only=True)
         model = AutoModelForQuestionAnswering.from_pretrained(
-            model_name_or_path, local_files_only=True
+            model_name_or_path, config=config, local_files_only=True
         )
         print(f"[MODEL] Found in local Hugging Face cache (no download): {model_name_or_path}")
         return tokenizer, model
     except (OSError, ValueError, AttributeError):
         print(f"[MODEL] Not found locally; downloading from Hugging Face Hub: {model_name_or_path}")
         tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, use_fast=True)
-        model = AutoModelForQuestionAnswering.from_pretrained(model_name_or_path)
+        config = _build_qa_config(model_name_or_path, local_files_only=False)
+        model = AutoModelForQuestionAnswering.from_pretrained(model_name_or_path, config=config)
         return tokenizer, model
 
 
