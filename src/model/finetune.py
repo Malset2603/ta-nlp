@@ -56,7 +56,7 @@ def load_pretrained_qa(model_name_or_path: str):
         )
         print(f"[MODEL] Found in local Hugging Face cache (no download): {model_name_or_path}")
         return tokenizer, model
-    except OSError:
+    except (OSError, ValueError, AttributeError):
         print(f"[MODEL] Not found locally; downloading from Hugging Face Hub: {model_name_or_path}")
         tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, use_fast=True)
         model = AutoModelForQuestionAnswering.from_pretrained(model_name_or_path)
