@@ -69,9 +69,9 @@ class MRCDataset(Dataset):
                 feature: Dict[str, Any] = {
                     "example_idx": idx,
                     "id": rec["id"],
-                    "input_ids": input_ids,
-                    "attention_mask": attention_mask,
-                    "token_type_ids": token_type_ids,
+                    "input_ids": torch.tensor(input_ids, dtype=torch.long),
+                    "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+                    "token_type_ids": torch.tensor(token_type_ids, dtype=torch.long),
                     "cls_index": cls_index,
                 }
 
@@ -155,30 +155,49 @@ class MRCDataset(Dataset):
         return self.features[index]
 
 
+def sort_indices_by_length(dataset: MRCDataset) -> List[int]:
+    """Return dataset indices sorted by descending input_ids length to minimize padding."""
+    return sorted(
+        range(len(dataset)),
+        key=lambda i: len(dataset.features[i]["input_ids"]),
+        reverse=True,
+    )
+
+
 class MRCCollator:
     """Dynamic padding collator for MRCDataset."""
 
-    def __init__(self, pad_token_id: int, is_train: bool = True) -> None:
+    def __init__(
+        self,
+        pad_token_id: int,
+        is_train: bool = True,
+        pad_to_multiple_of: Optional[int] = None,
+    ) -> None:
         self.pad_token_id = pad_token_id
         self.is_train = is_train
+        self.pad_to_multiple_of = pad_to_multiple_of
 
     def __call__(self, batch: List[Dict[str, Any]]) -> Dict[str, Any]:
-        max_len = max(len(item["input_ids"]) for item in batch)
+        batch_size = len(batch)
+        max_len = max(item["input_ids"].size(0) for item in batch)
+        if self.pad_to_multiple_of and self.pad_to_multiple_of > 1:
+            m = self.pad_to_multiple_of
+            max_len = ((max_len + m - 1) // m) * m
 
-        input_ids = []
-        attention_mask = []
-        token_type_ids = []
+        input_ids = torch.full((batch_size, max_len), self.pad_token_id, dtype=torch.long)
+        attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
+        token_type_ids = torch.zeros((batch_size, max_len), dtype=torch.long)
 
-        for item in batch:
-            pad_len = max_len - len(item["input_ids"])
-            input_ids.append(item["input_ids"] + [self.pad_token_id] * pad_len)
-            attention_mask.append(item["attention_mask"] + [0] * pad_len)
-            token_type_ids.append(item["token_type_ids"] + [0] * pad_len)
+        for i, item in enumerate(batch):
+            seq_len = item["input_ids"].size(0)
+            input_ids[i, :seq_len] = item["input_ids"]
+            attention_mask[i, :seq_len] = item["attention_mask"]
+            token_type_ids[i, :seq_len] = item["token_type_ids"]
 
         out: Dict[str, Any] = {
-            "input_ids": torch.tensor(input_ids, dtype=torch.long),
-            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
-            "token_type_ids": torch.tensor(token_type_ids, dtype=torch.long),
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "token_type_ids": token_type_ids,
         }
 
         if self.is_train:

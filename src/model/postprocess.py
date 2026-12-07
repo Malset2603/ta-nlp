@@ -2,7 +2,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from src.utils.metrics import evaluate_predictions
+from src.utils.metrics import compute_exact_match, compute_token_f1, evaluate_predictions
 
 
 def decode_single_example(
@@ -79,13 +79,13 @@ def tune_null_threshold(
     gold_records: List[Dict[str, Any]],
     num_candidates: int = 101,
 ) -> Tuple[float, Dict[str, float]]:
-    """Find null_score_diff_threshold that maximizes EM (tie-break by F1)."""
+    """Find null_score_diff_threshold over 101 percentile candidates (vectorized, exact match)."""
     finite_diffs = [
         item["score_diff"]
         for item in raw_predictions
         if abs(item["score_diff"]) < 1e8
     ]
-    if not finite_diffs:
+    if not finite_diffs or not gold_records:
         default_metrics = evaluate_predictions(
             gold_records, apply_null_threshold(raw_predictions, 0.0)
         )
@@ -94,19 +94,50 @@ def tune_null_threshold(
     percentiles = np.linspace(0, 100, num_candidates)
     candidates = sorted(set([0.0] + [float(v) for v in np.percentile(finite_diffs, percentiles)]))
 
+    raw_by_id = {item["id"]: item for item in raw_predictions}
+    n = len(gold_records)
+    score_diffs = np.empty(n, dtype=np.float64)
+    em_non_null = np.empty(n, dtype=np.float64)
+    f1_non_null = np.empty(n, dtype=np.float64)
+    em_null = np.empty(n, dtype=np.float64)
+    f1_null = np.empty(n, dtype=np.float64)
+
+    for i, rec in enumerate(gold_records):
+        item = raw_by_id.get(rec["id"])
+        best_text = (item["best_text"] if item is not None else "") or ""
+        score_diffs[i] = item["score_diff"] if item is not None else 1e9
+
+        is_imp = bool(rec.get("is_impossible", False))
+        answers = rec.get("answers") or []
+        if is_imp or len(answers) == 0:
+            gold_texts = [""]
+        else:
+            gold_texts = [a["text"] for a in answers if "text" in a] or [""]
+
+        em_non_null[i] = max(compute_exact_match(g, best_text) for g in gold_texts)
+        f1_non_null[i] = max(compute_token_f1(g, best_text) for g in gold_texts)
+        em_null[i] = max(compute_exact_match(g, "") for g in gold_texts)
+        f1_null[i] = max(compute_token_f1(g, "") for g in gold_texts)
+
+    # Evaluate baseline thr=0.0 first (matches original tie-breaking)
+    is_null_0 = score_diffs > 0.0
     best_threshold = 0.0
-    best_metrics = evaluate_predictions(
-        gold_records, apply_null_threshold(raw_predictions, 0.0)
+    best_key = (
+        float(np.where(is_null_0, em_null, em_non_null).mean()),
+        float(np.where(is_null_0, f1_null, f1_non_null).mean()),
     )
-    best_key = (best_metrics["exact_match"], best_metrics["f1"])
 
     for thr in candidates:
-        pred_map = apply_null_threshold(raw_predictions, thr)
-        metrics = evaluate_predictions(gold_records, pred_map)
-        key = (metrics["exact_match"], metrics["f1"])
+        is_null = score_diffs > thr
+        key = (
+            float(np.where(is_null, em_null, em_non_null).mean()),
+            float(np.where(is_null, f1_null, f1_non_null).mean()),
+        )
         if key > best_key:
             best_key = key
             best_threshold = thr
-            best_metrics = metrics
 
+    best_metrics = evaluate_predictions(
+        gold_records, apply_null_threshold(raw_predictions, best_threshold)
+    )
     return float(best_threshold), best_metrics

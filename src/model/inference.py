@@ -6,15 +6,16 @@ Step 3: Inference, local EM/F1 evaluation (if gold answers exist), and Codabench
 import argparse
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List
 
 import torch
-from torch.utils.data import DataLoader
-from transformers import AutoModelForQuestionAnswering, AutoTokenizer
+from torch.utils.data import DataLoader, Subset
+from transformers import AutoTokenizer
 
-from src.model.dataset import MRCCollator, MRCDataset
-from src.model.finetune import predict_raw, resolve_amp_context
+from src.model.dataset import MRCCollator, MRCDataset, sort_indices_by_length
+from src.model.finetune import _load_qa_model, predict_raw, resolve_amp_context
 from src.model.postprocess import apply_null_threshold
 from src.utils.io_utils import export_submission, load_jsonl, save_json, save_jsonl, set_seed
 from src.utils.metrics import evaluate_predictions
@@ -47,6 +48,7 @@ def main() -> None:
     parser.add_argument("--csv_filename", type=str, default="predictions.csv")
     parser.add_argument("--zip_filename", type=str, default="submission.zip")
     parser.add_argument("--csv_columns", type=str, default="id,answer")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True)")
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -72,8 +74,11 @@ def main() -> None:
     )
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir, use_fast=True, local_files_only=True)
-    model = AutoModelForQuestionAnswering.from_pretrained(args.model_dir, local_files_only=True)
+    model = _load_qa_model(args.model_dir, local_files_only=True)
     model.to(device)
+    if args.compile and hasattr(torch, "compile"):
+        print("[INFERENCE] Compiling model with torch.compile(dynamic=True)...")
+        model = torch.compile(model, dynamic=True)
 
     infer_records = load_jsonl(args.infer_path)
     infer_ds = MRCDataset(infer_records, tokenizer=tokenizer, max_length=args.max_length, is_train=False)
@@ -81,18 +86,21 @@ def main() -> None:
         os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    pad_mult = 8 if effective_precision in ("16", "bf16") else None
     dl_extra: Dict[str, Any] = {}
     if args.num_workers > 0:
         dl_extra["persistent_workers"] = True
         dl_extra["prefetch_factor"] = 2
 
+    infer_orig_ids = [r["id"] for r in infer_records]
+    infer_sorted_ds = Subset(infer_ds, sort_indices_by_length(infer_ds))
     infer_loader = DataLoader(
-        infer_ds,
+        infer_sorted_ds,
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
-        collate_fn=MRCCollator(pad_token_id=pad_id, is_train=False),
+        collate_fn=MRCCollator(pad_token_id=pad_id, is_train=False, pad_to_multiple_of=pad_mult),
         **dl_extra,
     )
 
@@ -103,6 +111,7 @@ def main() -> None:
         amp_ctx_factory=amp_ctx_factory,
         n_best_size=args.n_best_size,
         max_answer_length=args.max_answer_length,
+        orig_id_order=infer_orig_ids,
     )
     pred_map = apply_null_threshold(raw_preds, null_threshold)
 
@@ -126,18 +135,34 @@ def main() -> None:
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     preds_jsonl_path = args.output_dir / "predictions.jsonl"
-    save_jsonl(detailed_preds, preds_jsonl_path)
 
     cols = [c.strip() for c in args.csv_columns.split(",") if c.strip()]
     if len(cols) != 2:
         raise ValueError("--csv_columns must have exactly two comma-separated column names, e.g. 'id,answer'")
-    csv_path, zip_path = export_submission(
-        predictions=detailed_preds,
-        output_dir=args.output_dir,
-        csv_filename=args.csv_filename,
-        zip_filename=args.zip_filename,
-        csv_columns=(cols[0], cols[1]),
-    )
+
+    eval_records = load_jsonl(args.gold_path) if args.gold_path else infer_records
+    has_gold = bool(eval_records and any("answers" in r for r in eval_records))
+
+    # Run independent post-inference I/O (JSONL, CSV+ZIP) and local EM/F1 evaluation concurrently
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        fut_jsonl = executor.submit(save_jsonl, detailed_preds, preds_jsonl_path)
+        fut_sub = executor.submit(
+            export_submission,
+            detailed_preds,
+            args.output_dir,
+            args.csv_filename,
+            args.zip_filename,
+            (cols[0], cols[1]),
+        )
+        fut_eval = (
+            executor.submit(evaluate_predictions, eval_records, pred_map)
+            if has_gold
+            else None
+        )
+
+        fut_jsonl.result()
+        csv_path, zip_path = fut_sub.result()
+        eval_metrics = fut_eval.result() if fut_eval is not None else None
 
     metrics_payload: Dict[str, Any] = {
         "model_dir": str(args.model_dir),
@@ -151,10 +176,7 @@ def main() -> None:
         "submission_zip": str(zip_path),
     }
 
-    # Evaluate locally if gold answers are available
-    eval_records = load_jsonl(args.gold_path) if args.gold_path else infer_records
-    if eval_records and any("answers" in r for r in eval_records):
-        eval_metrics = evaluate_predictions(eval_records, pred_map)
+    if eval_metrics is not None:
         metrics_payload["evaluation"] = eval_metrics
         print(
             f"[INFERENCE EVAL] EM={eval_metrics['exact_match']:.4f} "
