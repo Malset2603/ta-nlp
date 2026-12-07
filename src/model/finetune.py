@@ -14,7 +14,7 @@ import argparse
 import math
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import [NVIDIA GB10
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -206,6 +206,12 @@ def main() -> None:
     parser.add_argument("--n_best_size", type=int, default=20)
     parser.add_argument("--max_answer_length", type=int, default=50)
     parser.add_argument("--early_stopping_patience", type=int, default=5, help="Default 5; 0 disables early stopping")
+    parser.add_argument(
+        "--early_stopping_min_delta",
+        type=float,
+        default=0.001,
+        help="Minimum EM/F1 gain to reset early stopping patience (default: 0.001)",
+    )
     parser.add_argument("--gradient_checkpointing", action="store_true")
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
@@ -286,6 +292,8 @@ def main() -> None:
 
     args.model_save_dir.mkdir(parents=True, exist_ok=True)
     best_key: Tuple[float, float] = (-1.0, -1.0)
+    best_es_em = -1.0
+    best_es_f1 = -1.0
     best_epoch = 0
     best_threshold = 0.0
     best_val_metrics: Dict[str, Any] = {}
@@ -384,7 +392,6 @@ def main() -> None:
             best_epoch = epoch
             best_threshold = tuned_thr
             best_val_metrics = tuned_metrics
-            no_improve_epochs = 0
 
             model.save_pretrained(args.model_save_dir)
             tokenizer.save_pretrained(args.model_save_dir)
@@ -401,10 +408,23 @@ def main() -> None:
                 args.model_save_dir / "threshold_config.json",
             )
             print(f"[CHECKPOINT] Saved new best model (EM={best_key[0]:.4f}, F1={best_key[1]:.4f}) -> {args.model_save_dir}")
+
+        em_gain = tuned_metrics["exact_match"] - best_es_em
+        f1_gain = tuned_metrics["f1"] - best_es_f1
+        significant_gain = (em_gain > args.early_stopping_min_delta) or (
+            abs(em_gain) <= 1e-12 and f1_gain > args.early_stopping_min_delta
+        )
+        if significant_gain:
+            best_es_em = tuned_metrics["exact_match"]
+            best_es_f1 = tuned_metrics["f1"]
+            no_improve_epochs = 0
         else:
             no_improve_epochs += 1
             if args.early_stopping_patience > 0 and no_improve_epochs >= args.early_stopping_patience:
-                print(f"[EARLY STOP] No improvement for {no_improve_epochs} epochs. Stopping at epoch {epoch}.")
+                print(
+                    f"[EARLY STOP] No gain > {args.early_stopping_min_delta} for {no_improve_epochs} epochs. "
+                    f"Stopping at epoch {epoch}."
+                )
                 break
 
     metrics_payload = {
