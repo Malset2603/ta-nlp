@@ -233,9 +233,20 @@ def main() -> None:
         help="Early stopping patience in epochs (default: 5; 0 = disabled)",
     )
     parser.add_argument(
+        "--early_stopping_min_delta",
+        type=float,
+        default=0.001,
+        help="Minimum EM/F1 gain to reset early stopping patience (default: 0.001)",
+    )
+    parser.add_argument(
         "--gradient_checkpointing",
         action="store_true",
         help="Enable gradient checkpointing to reduce GPU VRAM usage",
+    )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile(dynamic=True) for fused Inductor/Triton kernels",
     )
     parser.add_argument(
         "--model_checkpoint",
@@ -380,11 +391,14 @@ def main() -> None:
                 "--n_best_size", str(args.n_best_size),
                 "--max_answer_length", str(args.max_answer_length),
                 "--early_stopping_patience", str(args.early_stopping_patience),
+                "--early_stopping_min_delta", str(args.early_stopping_min_delta),
                 "--num_workers", str(args.num_workers),
                 "--seed", str(seed),
             ]
             if args.gradient_checkpointing:
                 cmd.append("--gradient_checkpointing")
+            if args.compile:
+                cmd.append("--compile")
             run_cmd(cmd, dry_run=args.dry_run)
 
         # Step 3: Inference & Submission Export
@@ -410,6 +424,8 @@ def main() -> None:
             ]
             if args.null_threshold is not None:
                 cmd.extend(["--null_threshold", str(args.null_threshold)])
+            if args.compile:
+                cmd.append("--compile")
             run_cmd(cmd, dry_run=args.dry_run)
 
         # Aggregate per-seed summary.json
