@@ -36,7 +36,7 @@ from src.model.postprocess import (
     tune_null_threshold,
 )
 from src.utils.io_utils import load_jsonl, save_json, set_seed
-from src.utils.metrics import evaluate_predictions
+from src.utils.metrics import read_reference, score_rows
 
 
 def _build_qa_config(model_name_or_path, local_files_only: bool):
@@ -241,7 +241,7 @@ def main() -> None:
         "--early_stopping_min_delta",
         type=float,
         default=0.001,
-        help="Minimum EM/F1 gain to reset early stopping patience (default: 0.001)",
+        help="Minimum leaderboard score=(EM+F1)/2 gain to reset early stopping patience (default: 0.001)",
     )
     parser.add_argument("--gradient_checkpointing", action="store_true")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True)")
@@ -270,7 +270,7 @@ def main() -> None:
 
     train_records = load_jsonl(args.train_path)
     val_records = load_jsonl(args.val_path)
-    gold_val_records = load_jsonl(args.gold_val_path) if args.gold_val_path else val_records
+    gold_val_rows = read_reference(args.gold_val_path if args.gold_val_path else args.val_path)
 
     # Batched Rust tokenization runs multi-threaded; disable before DataLoader forks if num_workers > 0
     print(f"[FINETUNE] Tokenizing train ({len(train_records)}) and val ({len(val_records)}) with max_length={args.max_length} (no sliding window)...")
@@ -335,9 +335,8 @@ def main() -> None:
     )
 
     args.model_save_dir.mkdir(parents=True, exist_ok=True)
-    best_key: Tuple[float, float] = (-1.0, -1.0)
-    best_es_em = -1.0
-    best_es_f1 = -1.0
+    best_key: Tuple[float, float, float] = (-1.0, -1.0, -1.0)
+    best_es_score = -1.0
     best_epoch = 0
     best_threshold = 0.0
     best_val_metrics: Dict[str, Any] = {}
@@ -415,10 +414,10 @@ def main() -> None:
                 max_answer_length=args.max_answer_length,
                 orig_id_order=val_orig_ids,
             )
-            default_metrics = evaluate_predictions(
-                gold_val_records, apply_null_threshold(raw_val_preds, 0.0)
+            default_metrics = score_rows(
+                gold_val_rows, apply_null_threshold(raw_val_preds, 0.0)
             )
-            tuned_thr, tuned_metrics = tune_null_threshold(raw_val_preds, gold_val_records)
+            tuned_thr, tuned_metrics = tune_null_threshold(raw_val_preds, gold_val_rows)
             elapsed = time.time() - t0
 
             epoch_record = {
@@ -433,12 +432,17 @@ def main() -> None:
 
             print(
                 f"[EPOCH {epoch}/{args.max_epoch}] loss={avg_train_loss:.4f} "
-                f"val_EM(thr=0)={default_metrics['exact_match']:.4f} "
-                f"val_EM(tuned={tuned_thr:.3f})={tuned_metrics['exact_match']:.4f} "
-                f"val_F1={tuned_metrics['f1']:.4f} time={elapsed:.1f}s"
+                f"val_score(thr=0)={default_metrics['score']:.4f} "
+                f"val_score(tuned={tuned_thr:.3f})={tuned_metrics['score']:.4f} "
+                f"val_EM={tuned_metrics['exact_match']:.4f} "
+                f"val_F1={tuned_metrics['token_f1']:.4f} time={elapsed:.1f}s"
             )
 
-            cur_key = (tuned_metrics["exact_match"], tuned_metrics["f1"])
+            cur_key = (
+                tuned_metrics["score"],
+                tuned_metrics["exact_match"],
+                tuned_metrics["token_f1"],
+            )
             if cur_key > best_key:
                 best_key = cur_key
                 best_epoch = epoch
@@ -454,8 +458,9 @@ def main() -> None:
                 threshold_payload = {
                     "null_threshold": best_threshold,
                     "best_epoch": best_epoch,
+                    "val_score": best_val_metrics["score"],
                     "val_exact_match": best_val_metrics["exact_match"],
-                    "val_f1": best_val_metrics["f1"],
+                    "val_token_f1": best_val_metrics["token_f1"],
                     "max_length": args.max_length,
                     "n_best_size": args.n_best_size,
                     "max_answer_length": args.max_answer_length,
@@ -470,17 +475,12 @@ def main() -> None:
                 )
                 print(
                     f"[CHECKPOINT] Queued async save for new best model "
-                    f"(EM={best_key[0]:.4f}, F1={best_key[1]:.4f}) -> {args.model_save_dir}"
+                    f"(score={best_key[0]:.4f}, EM={best_key[1]:.4f}, F1={best_key[2]:.4f}) -> {args.model_save_dir}"
                 )
 
-            em_gain = tuned_metrics["exact_match"] - best_es_em
-            f1_gain = tuned_metrics["f1"] - best_es_f1
-            significant_gain = (em_gain > args.early_stopping_min_delta) or (
-                abs(em_gain) <= 1e-12 and f1_gain > args.early_stopping_min_delta
-            )
-            if significant_gain:
-                best_es_em = tuned_metrics["exact_match"]
-                best_es_f1 = tuned_metrics["f1"]
+            score_gain = tuned_metrics["score"] - best_es_score
+            if score_gain > args.early_stopping_min_delta:
+                best_es_score = tuned_metrics["score"]
                 no_improve_epochs = 0
             else:
                 no_improve_epochs += 1
@@ -509,7 +509,10 @@ def main() -> None:
         "history": history,
     }
     save_json(metrics_payload, args.metrics_output)
-    print(f"[FINETUNE] Finished. Best epoch={best_epoch}, EM={best_key[0]:.4f}, F1={best_key[1]:.4f}")
+    print(
+        f"[FINETUNE] Finished. Best epoch={best_epoch}, "
+        f"score={best_key[0]:.4f}, EM={best_key[1]:.4f}, F1={best_key[2]:.4f}"
+    )
 
 
 if __name__ == "__main__":

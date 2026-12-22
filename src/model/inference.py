@@ -18,7 +18,7 @@ from src.model.dataset import MRCCollator, MRCDataset, sort_indices_by_length
 from src.model.finetune import _load_qa_model, predict_raw, resolve_amp_context
 from src.model.postprocess import apply_null_threshold
 from src.utils.io_utils import export_submission, load_jsonl, save_json, save_jsonl, set_seed
-from src.utils.metrics import evaluate_predictions
+from src.utils.metrics import read_reference, score_rows
 
 
 def main() -> None:
@@ -140,7 +140,8 @@ def main() -> None:
     if len(cols) != 2:
         raise ValueError("--csv_columns must have exactly two comma-separated column names, e.g. 'id,answer'")
 
-    eval_records = load_jsonl(args.gold_path) if args.gold_path else infer_records
+    eval_path = args.gold_path if args.gold_path else args.infer_path
+    eval_records = load_jsonl(eval_path)
     has_gold = bool(eval_records and any("answers" in r for r in eval_records))
 
     # Run independent post-inference I/O (JSONL, CSV+ZIP) and local EM/F1 evaluation concurrently
@@ -155,7 +156,7 @@ def main() -> None:
             (cols[0], cols[1]),
         )
         fut_eval = (
-            executor.submit(evaluate_predictions, eval_records, pred_map)
+            executor.submit(lambda: score_rows(read_reference(eval_path), pred_map))
             if has_gold
             else None
         )
@@ -179,9 +180,12 @@ def main() -> None:
     if eval_metrics is not None:
         metrics_payload["evaluation"] = eval_metrics
         print(
-            f"[INFERENCE EVAL] EM={eval_metrics['exact_match']:.4f} "
-            f"F1={eval_metrics['f1']:.4f} "
-            f"(has_ans EM={eval_metrics['has_ans_em']:.4f}, no_ans EM={eval_metrics['no_ans_em']:.4f})"
+            f"[INFERENCE EVAL] Score={eval_metrics['score']:.4f} "
+            f"EM={eval_metrics['exact_match']:.4f} "
+            f"F1={eval_metrics['token_f1']:.4f} "
+            f"(has_ans EM={eval_metrics['has_ans_exact_match']:.4f}, "
+            f"has_ans F1={eval_metrics['has_ans_token_f1']:.4f}, "
+            f"no_ans EM={eval_metrics['no_ans_exact_match']:.4f})"
         )
 
     save_json(metrics_payload, args.metrics_output)
