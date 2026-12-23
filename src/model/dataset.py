@@ -1,7 +1,10 @@
-from typing import Any, Dict, List, Optional
+import hashlib
+import os
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
 
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 
 class MRCDataset(Dataset):
@@ -162,6 +165,127 @@ def sort_indices_by_length(dataset: MRCDataset) -> List[int]:
         key=lambda i: len(dataset.features[i]["input_ids"]),
         reverse=True,
     )
+
+
+class DistributedLengthBucketSampler(Sampler[int]):
+    """Length-bucketed sampler for single-GPU and DDP training.
+
+    Groups similarly sized sequences into global batches to minimize padding FLOPs,
+    interleaves each global batch across DDP ranks so every GPU sees matching sequence
+    lengths per step (zero stragglers), and shuffles batch order deterministically per epoch.
+    """
+
+    def __init__(
+        self,
+        dataset: MRCDataset,
+        batch_size: int,
+        num_replicas: int = 1,
+        rank: int = 0,
+        seed: int = 42,
+        bucket_mult: int = 50,
+    ) -> None:
+        self.lengths = [len(f["input_ids"]) for f in dataset.features]
+        self.num_samples_total = len(self.lengths)
+        self.batch_size = max(1, batch_size)
+        self.num_replicas = max(1, num_replicas)
+        self.rank = rank
+        self.seed = seed
+        self.bucket_mult = max(1, bucket_mult)
+        self.epoch = 0
+
+        # Pad total count to a multiple of num_replicas so all DDP ranks have identical steps
+        self.num_samples = (self.num_samples_total + self.num_replicas - 1) // self.num_replicas
+        self.total_size = self.num_samples * self.num_replicas
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __iter__(self) -> Iterator[int]:
+        if self.num_samples_total == 0:
+            return iter([])
+
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+
+        indices = torch.randperm(self.num_samples_total, generator=g).tolist()
+        if len(indices) < self.total_size:
+            pad_count = self.total_size - len(indices)
+            indices.extend(indices[:pad_count])
+
+        global_bs = self.batch_size * self.num_replicas
+        mega_size = global_bs * self.bucket_mult
+
+        # Sort each mega-batch by descending length to tightly pack sequences
+        global_batches: List[List[int]] = []
+        for start in range(0, len(indices), mega_size):
+            mega = indices[start : start + mega_size]
+            mega.sort(key=lambda idx: self.lengths[idx], reverse=True)
+            for b_start in range(0, len(mega), global_bs):
+                global_batches.append(mega[b_start : b_start + global_bs])
+
+        # Shuffle global batch order for SGD stochasticity
+        batch_order = torch.randperm(len(global_batches), generator=g).tolist()
+
+        rank_indices: List[int] = []
+        for b_idx in batch_order:
+            gb = global_batches[b_idx]
+            # Round-robin within each length-sorted global batch keeps rank lengths matched
+            rank_indices.extend(gb[self.rank :: self.num_replicas])
+
+        return iter(rank_indices)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+
+def compute_dataset_cache_path(
+    cache_dir: Path,
+    source_path: Path,
+    tokenizer_name: str,
+    max_length: int,
+    is_train: bool,
+    rank: int = 0,
+    world_size: int = 1,
+) -> Path:
+    stat = source_path.stat()
+    sig = (
+        f"{source_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|"
+        f"{tokenizer_name}|{max_length}|train={is_train}|r={rank}|w={world_size}"
+    )
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
+    split_tag = "train" if is_train else f"eval_r{rank}w{world_size}"
+    return cache_dir / f"mrc_{split_tag}_{digest}.pt"
+
+
+def load_or_build_mrc_dataset(
+    records: List[Dict[str, Any]],
+    tokenizer,
+    max_length: int,
+    is_train: bool,
+    cache_path: Optional[Path] = None,
+) -> MRCDataset:
+    """Load tokenized features from disk cache if valid; otherwise tokenize and atomically save."""
+    if cache_path is not None and cache_path.is_file():
+        try:
+            features = torch.load(cache_path, map_location="cpu", weights_only=False)
+            if isinstance(features, list) and len(features) == len(records):
+                ds = MRCDataset.__new__(MRCDataset)
+                ds.records = records
+                ds.tokenizer = tokenizer
+                ds.max_length = max_length
+                ds.is_train = is_train
+                ds.features = features
+                return ds
+        except Exception:
+            pass
+
+    ds = MRCDataset(records, tokenizer=tokenizer, max_length=max_length, is_train=is_train)
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_suffix(f".{os.getpid()}.tmp")
+        torch.save(ds.features, tmp_path)
+        os.replace(tmp_path, cache_path)
+    return ds
 
 
 class MRCCollator:

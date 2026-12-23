@@ -21,8 +21,15 @@ def decode_single_example(
 
     null_score = float(start_logits[cls_index] + end_logits[cls_index])
 
-    start_indexes = np.argsort(start_logits)[-n_best_size:][::-1]
-    end_indexes = np.argsort(end_logits)[-n_best_size:][::-1]
+    # O(L) top-k selection via argpartition, sorted descending for deterministic tie-breaking
+    if seq_len > n_best_size:
+        s_part = np.argpartition(start_logits, -n_best_size)[-n_best_size:]
+        start_indexes = s_part[np.argsort(start_logits[s_part])[::-1]]
+        e_part = np.argpartition(end_logits, -n_best_size)[-n_best_size:]
+        end_indexes = e_part[np.argsort(end_logits[e_part])[::-1]]
+    else:
+        start_indexes = np.argsort(start_logits)[::-1]
+        end_indexes = np.argsort(end_logits)[::-1]
 
     best_score = -1e18
     best_text = ""
@@ -79,7 +86,8 @@ def tune_null_threshold(
     gold_rows: Dict[str, List[str]],
     num_candidates: int = 101,
 ) -> Tuple[float, Dict[str, float]]:
-    """Find null_score_diff_threshold maximizing leaderboard score = (EM + F1) / 2."""
+    """Find exact global-optimum null_score_diff_threshold maximizing (EM + F1) / 2 in O(N log N)."""
+    del num_candidates  # Kept for backward-compatible signature; exact sweep checks all boundaries
     finite_diffs = [
         item["score_diff"]
         for item in raw_predictions
@@ -90,9 +98,6 @@ def tune_null_threshold(
             gold_rows, apply_null_threshold(raw_predictions, 0.0)
         )
         return 0.0, default_metrics
-
-    percentiles = np.linspace(0, 100, num_candidates)
-    candidates = sorted(set([0.0] + [float(v) for v in np.percentile(finite_diffs, percentiles)]))
 
     raw_by_id = {item["id"]: item for item in raw_predictions}
     n = len(gold_rows)
@@ -116,18 +121,41 @@ def tune_null_threshold(
         em_null[i] = max(v[0] for v in null_scores)
         f1_null[i] = max(v[1] for v in null_scores)
 
-    # Evaluate baseline thr=0.0 first (matches original tie-breaking)
+    # Evaluate baseline thr=0.0 first (preserves tie-breaking preference for 0.0)
     is_null_0 = score_diffs > 0.0
     em_0 = float(np.where(is_null_0, em_null, em_non_null).mean())
     f1_0 = float(np.where(is_null_0, f1_null, f1_non_null).mean())
     best_threshold = 0.0
     best_key = ((em_0 + f1_0) / 2.0, em_0, f1_0)
 
-    for thr in candidates:
-        is_null = score_diffs > thr
-        em = float(np.where(is_null, em_null, em_non_null).mean())
-        f1 = float(np.where(is_null, f1_null, f1_non_null).mean())
-        key = ((em + f1) / 2.0, em, f1)
+    # Exact O(N log N) sweep over all unique score_diff boundaries via prefix/suffix sums
+    order = np.argsort(score_diffs, kind="mergesort")
+    sd = score_diffs[order]
+    em_nn_s = em_non_null[order]
+    f1_nn_s = f1_non_null[order]
+    em_nu_s = em_null[order]
+    f1_nu_s = f1_null[order]
+
+    pref_em_nn = np.concatenate(([0.0], np.cumsum(em_nn_s)))
+    pref_f1_nn = np.concatenate(([0.0], np.cumsum(f1_nn_s)))
+    pref_em_nu = np.concatenate(([0.0], np.cumsum(em_nu_s)))
+    pref_f1_nu = np.concatenate(([0.0], np.cumsum(f1_nu_s)))
+
+    em_all = (pref_em_nn + (pref_em_nu[-1] - pref_em_nu)) / n
+    f1_all = (pref_f1_nn + (pref_f1_nu[-1] - pref_f1_nu)) / n
+    score_all = 0.5 * (em_all + f1_all)
+
+    # Valid split indices k: all items < k are non-null (sd <= thr), all >= k are null (sd > thr)
+    valid_ks = [0]
+    for k in range(1, n):
+        if sd[k - 1] < sd[k] and abs(sd[k - 1]) < 1e8:
+            valid_ks.append(k)
+    if abs(sd[-1]) < 1e8:
+        valid_ks.append(n)
+
+    for k in valid_ks:
+        thr = float(sd[0] - 1e-6) if k == 0 else float(sd[k - 1])
+        key = (float(score_all[k]), float(em_all[k]), float(f1_all[k]))
         if key > best_key:
             best_key = key
             best_threshold = thr

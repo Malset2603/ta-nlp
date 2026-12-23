@@ -49,12 +49,16 @@ STEP_ALIASES: Dict[str, int] = {
 }
 
 
-def run_cmd(cmd: List[str], dry_run: bool = False) -> int:
+def run_cmd(cmd: List[str], dry_run: bool = False, deterministic: bool = True) -> int:
     print(f"\n[RUN] {' '.join(cmd)}")
     if dry_run:
         return 0
     env = os.environ.copy()
     env.setdefault("TOKENIZERS_PARALLELISM", "true")
+    if deterministic:
+        env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    else:
+        env.pop("CUBLAS_WORKSPACE_CONFIG", None)
     cwd = os.getcwd()
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{cwd}{os.pathsep}{existing_pp}" if existing_pp else cwd
@@ -249,6 +253,27 @@ def main() -> None:
         help="Enable torch.compile(dynamic=True) for fused Inductor/Triton kernels",
     )
     parser.add_argument(
+        "--no_deterministic",
+        action="store_true",
+        help="Disable strict GPU/cuBLAS/SDPA determinism for higher throughput (enables Flash/MemEfficient SDPA)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Save per-epoch resumable state (last_checkpoint.pt) and resume from it if present",
+    )
+    parser.add_argument(
+        "--cache_dir",
+        type=Path,
+        default=Path(".cache/tokenized"),
+        help="Directory for cached tokenized datasets (default: .cache/tokenized)",
+    )
+    parser.add_argument(
+        "--no_cache",
+        action="store_true",
+        help="Disable tokenized dataset disk caching",
+    )
+    parser.add_argument(
         "--model_checkpoint",
         type=Path,
         default=None,
@@ -295,6 +320,14 @@ def main() -> None:
 
     # Execution controls
     parser.add_argument(
+        "--nproc",
+        "--num_gpus",
+        dest="nproc",
+        type=int,
+        default=1,
+        help="Number of DDP processes/GPUs for fine-tuning and inference via torchrun (default: 1 = single GPU/CPU)",
+    )
+    parser.add_argument(
         "--seed",
         type=parse_seeds,
         default=[42],
@@ -304,6 +337,8 @@ def main() -> None:
     parser.add_argument("--dry_run", action="store_true", help="Preview commands without executing")
 
     args = parser.parse_args()
+    if args.nproc < 1:
+        parser.exit(1, "[ERROR] --nproc must be >= 1\n")
     steps = parse_steps(args.step)
     seeds = args.seed if isinstance(args.seed, list) else parse_seeds(args.seed)
     exp_name = args.exp or f"indobert-large-p2-{args.mode}"
@@ -364,14 +399,28 @@ def main() -> None:
 
         print(
             f"\n[INFO] exp={exp_name} mode={args.mode} seed={seed} model={args.model} "
-            f"precision={args.precision} batch_size={args.batch_size} max_epoch={args.max_epoch} "
+            f"nproc={args.nproc} precision={args.precision} batch_size={args.batch_size} "
+            f"grad_accum={args.grad_accum_steps} max_epoch={args.max_epoch} "
             f"max_length={args.max_length} steps={sorted(steps)} output_dir={out_dir}"
         )
 
-        # Step 2: Fine-tune IndoBERT Large P2
+        # Build shared launcher for GPU steps (Step 2 & Step 3)
+        if args.nproc > 1:
+            gpu_launcher = [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--standalone",
+                "--nproc_per_node",
+                str(args.nproc),
+            ]
+        else:
+            gpu_launcher = [sys.executable]
+
+        # Step 2: Fine-tune IndoBERT Large P2 (single-process or multi-GPU DDP via torchrun)
         if 2 in steps:
             cmd = [
-                sys.executable,
+                *gpu_launcher,
                 "src/model/finetune.py",
                 "--model", args.model,
                 "--train_path", str(train_input),
@@ -399,12 +448,20 @@ def main() -> None:
                 cmd.append("--gradient_checkpointing")
             if args.compile:
                 cmd.append("--compile")
-            run_cmd(cmd, dry_run=args.dry_run)
+            if args.no_deterministic:
+                cmd.append("--no_deterministic")
+            if args.resume:
+                cmd.append("--resume")
+            if args.no_cache:
+                cmd.append("--no_cache")
+            else:
+                cmd.extend(["--cache_dir", str(args.cache_dir)])
+            run_cmd(cmd, dry_run=args.dry_run, deterministic=not args.no_deterministic)
 
-        # Step 3: Inference & Submission Export
+        # Step 3: Inference & Submission Export (single-process or multi-GPU DDP via torchrun)
         if 3 in steps:
             cmd = [
-                sys.executable,
+                *gpu_launcher,
                 "src/model/inference.py",
                 "--model_dir", str(model_dir),
                 "--infer_path", str(infer_input),
@@ -426,7 +483,13 @@ def main() -> None:
                 cmd.extend(["--null_threshold", str(args.null_threshold)])
             if args.compile:
                 cmd.append("--compile")
-            run_cmd(cmd, dry_run=args.dry_run)
+            if args.no_deterministic:
+                cmd.append("--no_deterministic")
+            if args.no_cache:
+                cmd.append("--no_cache")
+            else:
+                cmd.extend(["--cache_dir", str(args.cache_dir)])
+            run_cmd(cmd, dry_run=args.dry_run, deterministic=not args.no_deterministic)
 
         # Aggregate per-seed summary.json
         if not args.dry_run:

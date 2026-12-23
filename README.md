@@ -27,6 +27,10 @@ python -m venv .venv
 | `--batch_size` | `32` | Ukuran batch training |
 | `--max_epoch` (alias `--epoch`) | `10` | Jumlah maksimum epoch training |
 | `--step` (alias `--steps`) | `all` | `all`, atau gabungan dari `tfidf`/`1`, `finetune`/`2`, `inference`/`3` |
+| `--nproc` (alias `--num_gpus`) | `1` | Jumlah proses/GPU untuk multi-GPU DDP via `torchrun` pada fine-tuning & inferensi |
+| `--no_deterministic` | `False` | Matikan kunci ketat cuBLAS/cuDNN/SDPA demi throughput maksimal (aktifkan Flash/MemEfficient SDPA) |
+| `--resume` | `False` | Simpan `last_checkpoint.pt` per epoch dan lanjut otomatis jika training terputus |
+| `--cache_dir` / `--no_cache` | `.cache/tokenized` | Cache fitur hasil tokenisasi di disk untuk mempercepat DDP & multi-seed |
 
 ### Contoh Perintah
 
@@ -43,6 +47,11 @@ python -m venv .venv
 3. **Hemat VRAM (FP16 + gradient checkpointing + gradient accumulation):**
    ```powershell
    python run_pipeline.py --mode plm --exp indobert-e2e-fp16 --precision 16 --batch_size 8 --grad_accum_steps 4 --gradient_checkpointing
+   ```
+
+4. **Multi-GPU DDP (mis. Kaggle 2× T4 — effective global batch size = 8 × 2 GPU × 2 accum = 32):**
+   ```powershell
+   python run_pipeline.py --mode plm --exp indobert-e2e-ddp --nproc 2 --precision 16 --batch_size 8 --grad_accum_steps 2 --gradient_checkpointing
    ```
 
 4. **Jalankan step tertentu saja (mis. hanya inferensi atau hanya TF-IDF):**
